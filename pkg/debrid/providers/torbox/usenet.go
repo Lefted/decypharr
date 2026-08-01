@@ -188,7 +188,7 @@ func (tb *Torbox) controlUsenetDownload(ctx context.Context, id string, operatio
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("torbox controlusenetdownload %s: HTTP %d", operation, resp.StatusCode)
+		return fmt.Errorf("torbox controlusenetdownload %s: %w", operation, apiError(resp))
 	}
 	return nil
 }

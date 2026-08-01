@@ -115,6 +115,32 @@ func (tb *Torbox) Logger() zerolog.Logger {
 	return tb.logger
 }
 
+// captureErrorBody buffers an error response body so the caller can still read it.
+// The do* helpers close the body before returning, so without this every failure
+// collapses to a bare status code and TorBox's own explanation — the part that says
+// which field is wrong, e.g. {"error":"INVALID_OPTION","detail":"Invalid operation…"} —
+// is thrown away.
+func captureErrorBody(resp *http.Response) {
+	if resp == nil || resp.StatusCode < 400 {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+}
+
+// apiError renders a failed TorBox response, including the body captured by
+// captureErrorBody when there is one.
+func apiError(resp *http.Response) error {
+	body, _ := io.ReadAll(resp.Body)
+	if detail := strings.TrimSpace(string(body)); detail != "" {
+		return fmt.Errorf("torbox API error: Status: %d: %s", resp.StatusCode, detail)
+	}
+	return apiError(resp)
+}
+
 // doGet performs a GET request and unmarshals the response
 func (tb *Torbox) doGet(endpoint string, queryParams map[string]string, result interface{}) (*http.Response, error) {
 	u, err := url.Parse(tb.Host + endpoint)
@@ -140,6 +166,7 @@ func (tb *Torbox) doGet(endpoint string, queryParams map[string]string, result i
 		return nil, err
 	}
 	defer resp.Body.Close()
+	captureErrorBody(resp)
 
 	if result != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength != 0 {
 		if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(result); err != nil {
@@ -168,6 +195,7 @@ func (tb *Torbox) doPostForm(endpoint string, formData map[string]string, result
 		return nil, err
 	}
 	defer resp.Body.Close()
+	captureErrorBody(resp)
 
 	if result != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength != 0 {
 		if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(result); err != nil {
@@ -200,6 +228,7 @@ func (tb *Torbox) doPost(endpoint string, payload interface{}) (*http.Response, 
 		return nil, err
 	}
 	defer resp.Body.Close()
+	captureErrorBody(resp)
 
 	return resp, nil
 }
@@ -225,6 +254,7 @@ func (tb *Torbox) doDelete(endpoint string, payload interface{}) (*http.Response
 		return nil, err
 	}
 	defer resp.Body.Close()
+	captureErrorBody(resp)
 
 	return resp, nil
 }
@@ -288,7 +318,7 @@ func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
 		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode == http.StatusBadGateway {
 			return nil, customerror.HosterUnavailableError
 		}
-		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		return nil, apiError(resp)
 	}
 	if data.Data == nil {
 		return nil, fmt.Errorf("error adding torrent")
@@ -337,7 +367,7 @@ func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		return nil, apiError(resp)
 	}
 	data := res.Data
 	if data == nil {
@@ -402,7 +432,7 @@ func (tb *Torbox) loadDownloadPresent() error {
 			return err
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+			return apiError(resp)
 		}
 		if res.Data == nil || len(*res.Data) == 0 {
 			break
@@ -426,7 +456,7 @@ func (tb *Torbox) UpdateTorrent(t *types.Torrent) error {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		return apiError(resp)
 	}
 	data := res.Data
 	name := data.Name
@@ -514,7 +544,7 @@ func (tb *Torbox) DeleteTorrent(torrentId string) error {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		return apiError(resp)
 	}
 
 	tb.logger.Info().Msgf("Torrent %s deleted from Torbox", torrentId)
@@ -605,7 +635,7 @@ func (tb *Torbox) getTorrents(offset int) ([]*types.Torrent, error) {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		return nil, apiError(resp)
 	}
 
 	if !res.Success || res.Data == nil {
@@ -733,7 +763,7 @@ func (tb *Torbox) GetProfile() (*types.Profile, error) {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		return nil, apiError(resp)
 	}
 
 	userData := data.Data

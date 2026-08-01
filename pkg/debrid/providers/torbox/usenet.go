@@ -177,7 +177,8 @@ func (tb *Torbox) WaitForUsenetCached(ctx context.Context, id string, onProgress
 }
 
 // controlUsenetDownload sends a control operation to TorBox for a usenet download.
-// Valid operations: "Delete", "Pause", "Resume".
+// The operation is lowercase; "Delete" gets 400 INVALID_OPTION, whose detail lists the
+// only value this endpoint accepts: "delete".
 // Note: TorBox auto-manages its download queue; system-paused downloads cannot
 // be resumed via this endpoint (returns 400). Only user-paused downloads respond.
 func (tb *Torbox) controlUsenetDownload(ctx context.Context, id string, operation string) error {
@@ -195,7 +196,7 @@ func (tb *Torbox) controlUsenetDownload(ctx context.Context, id string, operatio
 
 // DeleteUsenetDownload removes a usenet download from TorBox.
 func (tb *Torbox) DeleteUsenetDownload(ctx context.Context, id string) error {
-	return tb.controlUsenetDownload(ctx, id, "Delete")
+	return tb.controlUsenetDownload(ctx, id, "delete")
 }
 
 // fetchUsenetDownloadLink fetches a CDN download URL for a specific file in a usenet download.

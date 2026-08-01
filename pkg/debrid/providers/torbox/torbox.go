@@ -535,10 +535,18 @@ func (tb *Torbox) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
 	}
 }
 
+// DeleteTorrent removes a torrent from the TorBox account.
+//
+// The control endpoint is POST-only and takes the id in the BODY: there is no
+// /controltorrent/{id} route, so the DELETE this used to send 404'd every time and the
+// torrent stayed in the account. The verb field is `operation`, not `action` (`action`
+// gets 422 "Field required: operation"), and its value is lowercase — "Delete" gets
+// 400 INVALID_OPTION, which lists the accepted set: reannounce, delete, resume,
+// stop_seeding.
 func (tb *Torbox) DeleteTorrent(torrentId string) error {
-	payload := map[string]string{"torrent_id": torrentId, "action": "Delete"}
+	payload := map[string]string{"torrent_id": torrentId, "operation": "delete"}
 
-	resp, err := tb.doDelete(fmt.Sprintf("/api/torrents/controltorrent/%s", torrentId), payload)
+	resp, err := tb.doPost("/api/torrents/controltorrent", payload)
 	if err != nil {
 		return err
 	}

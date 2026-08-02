@@ -27,12 +27,11 @@ import (
 )
 
 type Downloader struct {
-	manager      *Manager
-	strmURL      string
-	mountPath    string
-	dest         string
-	logger       zerolog.Logger
-	maxDownloads int
+	manager   *Manager
+	strmURL   string
+	mountPath string
+	dest      string
+	logger    zerolog.Logger
 }
 
 const (
@@ -71,12 +70,11 @@ func NewDownloadManager(manager *Manager) *Downloader {
 		strmURL = fmt.Sprintf("http://%s:%s", bindAddress, cfg.Port)
 	}
 	return &Downloader{
-		manager:      manager,
-		strmURL:      strmURL,
-		mountPath:    cfg.Mount.MountPath,
-		logger:       manager.logger.With().Str("component", "downloader").Logger(),
-		dest:         cfg.DownloadFolder,
-		maxDownloads: cfg.MaxDownloads,
+		manager:   manager,
+		strmURL:   strmURL,
+		mountPath: cfg.Mount.MountPath,
+		logger:    manager.logger.With().Str("component", "downloader").Logger(),
+		dest:      cfg.DownloadFolder,
 	}
 }
 
@@ -270,21 +268,22 @@ func (d *Downloader) processSymlink(entry *storage.Entry, mountPath string) erro
 		return err
 	}
 
-	// Run ffprobe on files to warm cache and trigger imports.
-	// Skip for NZB entries: their FUSE files are served on-demand from NNTP,
-	// so ffprobe blocks on a D-state kernel read and cmd.Wait() never returns,
-	// preventing completeEntry from being called. PreCache in usenet.go handles
-	// cache warming for NZB via head/tail segment pre-fetch instead.
-	if !d.manager.config.SkipPreCache && len(filePaths) > 0 && !entry.IsNZB() {
+	// Warm the mount cache for the first few files so a subsequent import scan is fast.
+	// Skip for NZB entries: their FUSE files are served on-demand from NNTP, so a probe
+	// blocks on a D-state kernel read and never returns, preventing completeEntry from
+	// being called. It would also turn a small import probe into a substantial
+	// background download holding an active slot. PreCache in usenet.go warms NZB via
+	// head/tail segment pre-fetch instead.
+	if !entry.IsNZB() && !d.manager.config.SkipPreCache && len(filePaths) > 0 {
 		probeFiles := filePaths
 		if len(probeFiles) > MaxNZBPreCacheFiles {
 			probeFiles = probeFiles[:MaxNZBPreCacheFiles]
 		}
-		d.logger.Debug().Int("files", len(probeFiles)).Msgf("Running ffprobe on %s", entry.Name)
-		if err := d.manager.RunFFprobe(probeFiles); err != nil {
-			d.logger.Error().Msgf("Failed to run ffprobe: %s", err)
+		d.logger.Debug().Int("files", len(probeFiles)).Msgf("Warming cache for %s", entry.Name)
+		if err := d.manager.WarmFileCache(probeFiles); err != nil {
+			d.logger.Error().Msgf("Failed to warm cache: %s", err)
 		} else {
-			d.logger.Debug().Str("entry", entry.Name).Msgf("Ran ffprobe on %d/%d files", len(probeFiles), len(filePaths))
+			d.logger.Debug().Str("entry", entry.Name).Msgf("Warmed cache for %d/%d files", len(probeFiles), len(filePaths))
 		}
 	}
 
@@ -699,9 +698,6 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) (retErr error)
 	}
 
 	p := pool.New().WithErrors().WithFirstError()
-	if d.maxDownloads > 0 {
-		p = p.WithMaxGoroutines(d.maxDownloads)
-	}
 	for _, task := range tasks {
 		p.Go(func() error {
 			if err := d.localDownloader(
@@ -772,10 +768,10 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) (retErr error) 
 	}
 	fileErrs := make([]fileErr, len(files))
 
+	// No goroutine cap: v2.4 removed Downloader.maxDownloads (config MaxDownloads
+	// became the global MaxActiveDownloads, which gates entries rather than the
+	// files within one). Real concurrency is bounded by the NNTP connection pool.
 	p := pool.New()
-	if d.maxDownloads > 0 {
-		p = p.WithMaxGoroutines(d.maxDownloads)
-	}
 	for i, file := range files {
 		i, file := i, file
 		p.Go(func() {

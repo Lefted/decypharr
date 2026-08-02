@@ -39,6 +39,8 @@ type RepairStatus struct {
 type RepairRunOptions struct {
 	IgnoreLastChecked bool
 	AutoRepair        *bool
+	UnrestrictLink    bool
+	ProtocolScope     string
 }
 
 type ClearRepairStateResult struct {
@@ -83,6 +85,42 @@ func NewRepair(m *Manager) *Repair {
 }
 
 func (r *Repair) cfg() config.RepairConfig { return config.Get().Repair }
+
+func normalizeRepairProtocolScope(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "all", "both":
+		return "all"
+	case string(config.ProtocolTorrent):
+		return string(config.ProtocolTorrent)
+	case string(config.ProtocolNZB):
+		return string(config.ProtocolNZB)
+	default:
+		return ""
+	}
+}
+
+func (r *Repair) effectiveProtocolScope(opts RepairRunOptions) string {
+	if scope := normalizeRepairProtocolScope(opts.ProtocolScope); scope != "" {
+		return scope
+	}
+	if r.cfg().SkipNZBRepair {
+		return string(config.ProtocolTorrent)
+	}
+	return "all"
+}
+
+func repairProtocolMatches(scope string, protocol config.Protocol) bool {
+	switch normalizeRepairProtocolScope(scope) {
+	case "", "all":
+		return true
+	case string(config.ProtocolTorrent):
+		return protocol == config.ProtocolTorrent
+	case string(config.ProtocolNZB):
+		return protocol == config.ProtocolNZB
+	default:
+		return true
+	}
+}
 
 func (r *Repair) workers() int {
 	if w := r.cfg().Workers; w > 0 {
@@ -368,6 +406,12 @@ func (r *Repair) runSweep(trigger storage.RepairRunTrigger, opts RepairRunOption
 			sourceParts = append(sourceParts, "no-auto-repair")
 		}
 	}
+	if opts.UnrestrictLink {
+		sourceParts = append(sourceParts, "unrestrict-link")
+	}
+	if scope := normalizeRepairProtocolScope(opts.ProtocolScope); scope != "" {
+		sourceParts = append(sourceParts, "protocol-"+scope)
+	}
 	run := &storage.RepairRun{
 		ID:        uuid.NewString(),
 		Trigger:   trigger,
@@ -389,9 +433,7 @@ func (r *Repair) runSweep(trigger storage.RepairRunTrigger, opts RepairRunOption
 		return "", fmt.Errorf("failed to persist repair run: %w", err)
 	}
 
-	r.runWG.Add(1)
-	go func() {
-		defer r.runWG.Done()
+	r.runWG.Go(func() {
 		defer func() {
 			r.mu.Lock()
 			if r.activeRunID == run.ID {
@@ -402,7 +444,7 @@ func (r *Repair) runSweep(trigger storage.RepairRunTrigger, opts RepairRunOption
 			cancel()
 		}()
 		r.executeSweep(runCtx, run, opts)
-	}()
+	})
 
 	r.logger.Info().Str("run_id", run.ID).Str("trigger", string(trigger)).Msg("Repair sweep started")
 	return run.ID, nil
@@ -432,7 +474,7 @@ func (r *Repair) finalizeRun(run *storage.RepairRun, status storage.RepairRunSta
 	}
 	_ = r.manager.storage.PruneRepairRuns(repairHistoryRetained)
 
-	if r.cfg().NotifyOnComplete && r.manager.Notifications != nil {
+	if r.manager.Notifications != nil {
 		if event := notificationEventFor(status); event != "" {
 			r.manager.Notifications.Notify(notifications.Event{
 				Type:    event,

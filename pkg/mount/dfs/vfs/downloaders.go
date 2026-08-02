@@ -11,6 +11,7 @@ import (
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
+	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	fuseconfig "github.com/sirrobot01/decypharr/pkg/mount/dfs/config"
 	"github.com/sirrobot01/decypharr/pkg/mount/dfs/vfs/ranges"
@@ -25,16 +26,27 @@ const (
 	maxErrorCount = 10
 	// downloaderWindow is how close a read must be to reuse a downloader
 	downloaderWindow = 4 * 1024 * 1024 // 4MB
+	// probeChunkSize is the (small) initial chunk a priority downloader uses.
+	// Latency-sensitive probe reads (ffprobe seeking to the moov atom near EOF)
+	// must return a few bytes fast and release the NNTP connection quickly,
+	// instead of being bundled behind a multi-MB read-ahead chunk.
+	probeChunkSize = 1 * 1024 * 1024 // 1MB
 	// kickerInterval is how often the safety-net ticker checks waiters and idle timeout
 	kickerInterval = 5 * time.Second
 	// activeWaiterKickerInterval is the faster fallback cadence while readers are blocked.
 	activeWaiterKickerInterval = 1 * time.Second
 	// idleTimeout is how long before stopping all downloaders due to inactivity
 	idleTimeout = 30 * time.Second
-	// circuitCooldownDuration is how long to block requests after max errors reached
-	circuitCooldownDuration = 20 * time.Minute
-	// noProgressTimeout is the max time a stream attempt may run without any bytes written.
-	noProgressTimeout = 45 * time.Second
+	// circuitCooldownDuration is how long to block requests after max errors
+	// reached. Kept short: a probe-heavy workload (Sonarr/Radarr library
+	// scans) issues many short-lived reads, so a long lockout turns a brief
+	// provider hiccup into minutes of "unable to detect if file is a sample".
+	circuitCooldownDuration = 2 * time.Minute
+	// noProgressTimeout is the max time a stream attempt may run without any
+	// bytes written. Keep this above the NNTP per-segment idle timeout so a
+	// slow/stalled usenet provider can be classified and retried before DFS
+	// cancels the attempt.
+	noProgressTimeout = 90 * time.Second
 	// noProgressCheckInterval is how often stall detection checks for forward progress.
 	noProgressCheckInterval = 1 * time.Second
 	// maxChunkSizeMultiplier caps adaptive chunk growth at this multiple of baseChunkSize.
@@ -64,6 +76,13 @@ type Downloaders struct {
 	// It blocks the idle-restart path from spinning up a fresh kicker before
 	// the previous one has fully exited and the new ctx is installed.
 	stopping bool
+	// stopCond is broadcast when StopAll finishes tearing down a session
+	// (stopping goes false and a fresh ctx is installed). Download waits on
+	// it instead of proceeding mid-teardown: a downloader spawned on the old,
+	// already-canceled ctx exits instantly and fails every pending waiter
+	// with a spurious "context canceled" read error. Lazily initialized under
+	// mu via stopCondLocked.
+	stopCond *sync.Cond
 	// idle is true when all downloaders have stopped. Guarded by mu so that
 	// the restart decision in Download() and the teardown in StopAll() are
 	// serialized with kicker lifecycle changes.
@@ -109,6 +128,10 @@ func (dls *Downloaders) untrackStreamLocked() {
 type waiter struct {
 	r       ranges.Range
 	errChan chan<- error
+	// priority marks a latency-sensitive read (e.g. ffprobe's near-EOF moov
+	// seek). Priority waiters spawn a dedicated small-chunk downloader with no
+	// read-ahead extension so they don't queue behind bulk prefetch.
+	priority bool
 }
 
 // downloader represents a single download goroutine
@@ -129,6 +152,9 @@ type downloader struct {
 
 	baseChunkSize    int64
 	currentChunkSize int64
+	// priority downloaders keep a small fixed chunk size (no adaptive growth)
+	// so each Stream call is short and yields its connection quickly.
+	priority bool
 
 	wg sync.WaitGroup
 
@@ -233,6 +259,14 @@ func NewDownloaders(ctx context.Context, mgr *manager.Manager, item *CacheItem, 
 
 // Download blocks until the range r is on disk, or until ctx is canceled.
 func (dls *Downloaders) Download(ctx context.Context, r ranges.Range) error {
+	return dls.DownloadWithPriority(ctx, r, false)
+}
+
+// DownloadWithPriority is Download with an optional priority hint. Priority
+// reads (small/random/near-EOF, e.g. ffprobe) get a dedicated small-chunk
+// downloader with no read-ahead extension so they are not starved behind bulk
+// sequential prefetch under high connection load.
+func (dls *Downloaders) DownloadWithPriority(ctx context.Context, r ranges.Range, priority bool) error {
 	// Circuit breaker: reject immediately if circuit is open
 	if dls.isCircuitOpen() {
 		lastErr := dls.getLastErr()
@@ -248,22 +282,26 @@ func (dls *Downloaders) Download(ctx context.Context, r ranges.Range) error {
 	dls.touchActivity()
 
 	dls.mu.Lock()
+	// Wait out an in-flight StopAll: it has (or is about to have) canceled the
+	// current ctx, and anything we start on it dies instantly. StopAll always
+	// clears stopping and broadcasts, so this wait is bounded.
+	for dls.stopping && !dls.closed {
+		dls.stopCondLocked().Wait()
+	}
 	if dls.closed {
 		dls.mu.Unlock()
 		return errors.New("downloaders closed")
 	}
 
-	// Lazy restart: if we went idle, restart the kicker goroutine. Skipped
-	// while stopping so we don't race a new kicker against StopAll()'s wait
-	// on the old kickerDone channel.
-	if dls.idle && !dls.stopping {
+	// Lazy restart: if we went idle, restart the kicker goroutine.
+	if dls.idle {
 		dls.idle = false
 		dls.ensureKickerRunningLocked()
 	}
 
 	// Fast path: already have it
 	if dls.item.HasRange(r) {
-		if err := dls.ensureDownloaderLocked(r); err != nil {
+		if err := dls.ensureDownloaderLocked(r, priority); err != nil {
 			dls.mu.Unlock()
 			return err
 		}
@@ -272,11 +310,11 @@ func (dls *Downloaders) Download(ctx context.Context, r ranges.Range) error {
 	}
 	// Create waiter channel
 	errChan := make(chan error, 1)
-	dls.waiters = append(dls.waiters, waiter{r: r, errChan: errChan})
+	dls.waiters = append(dls.waiters, waiter{r: r, errChan: errChan, priority: priority})
 	dls.waiterCount.Add(1)
 
 	// Ensure downloader running
-	if err := dls.ensureDownloaderLocked(r); err != nil {
+	if err := dls.ensureDownloaderLocked(r, priority); err != nil {
 		// Remove our waiter on error
 		dls.removeWaiterLocked(errChan)
 		dls.mu.Unlock()
@@ -297,6 +335,54 @@ func (dls *Downloaders) Download(ctx context.Context, r ranges.Range) error {
 		dls.mu.Unlock()
 		return ctx.Err()
 	}
+}
+
+const (
+	// downloadRetryAttempts bounds how many times a read re-attempts a
+	// transient download failure before surfacing EIO to FUSE. ffprobe treats
+	// one EIO as fatal ("unable to detect if file is a sample"), so a single
+	// connection-starvation blip under load must not fail it — but we must not
+	// block it long either, since ffprobe has its own I/O timeout.
+	downloadRetryAttempts = 3
+	downloadRetryBackoff  = 150 * time.Millisecond
+
+	// probeTailZone: a read whose end lands in the final zone of the file is
+	// treated as a latency-sensitive probe (ffprobe seeking to the MP4 moov
+	// atom / MKV cues near EOF). For sequential playback this only matters at
+	// the very end, where read-ahead is clipped anyway — negligible cost.
+	probeTailZone = 64 * 1024 * 1024
+)
+
+// isProbeRead reports whether a read looks like a media-probe access pattern
+// (near-EOF), which should be prioritized over bulk sequential prefetch.
+func isProbeRead(off, length, fileSize int64) bool {
+	if fileSize <= 0 || length <= 0 {
+		return false
+	}
+	return off+length >= fileSize-probeTailZone
+}
+
+// DownloadWithRetry blocks until r is available, re-attempting transient
+// failures a few times with short backoff so a momentary connection shortage
+// under high load does not surface as a hard read error to ffprobe. It fails
+// fast (no retry) on cancellation, an open circuit breaker, or a non-transient
+// error — retrying those would only spin.
+func (dls *Downloaders) DownloadWithRetry(ctx context.Context, r ranges.Range, priority bool) error {
+	var err error
+	for attempt := range downloadRetryAttempts {
+		if err = dls.DownloadWithPriority(ctx, r, priority); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || dls.isCircuitOpen() || !customerror.IsRetriableError(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(downloadRetryBackoff * time.Duration(attempt+1)):
+		}
+	}
+	return err
 }
 
 // removeWaiterLocked removes a waiter by its channel (call with lock held).
@@ -323,9 +409,15 @@ func (dls *Downloaders) getLastErr() error {
 // It extends the requested range by readAheadSize before clipping to missing
 // data, so the downloader's target always stays ahead of the read position.
 // The downloader idle timeout naturally limits waste on probes/seeks.
-func (dls *Downloaders) ensureDownloaderLocked(r ranges.Range) error {
-	// Extend by read-ahead then clip to actual missing bytes.
-	r = dls.extendAndFindMissingRangeLocked(r)
+func (dls *Downloaders) ensureDownloaderLocked(r ranges.Range, priority bool) error {
+	// Priority reads fetch only the missing bytes they actually need (no
+	// read-ahead extension) so they complete and release the connection fast.
+	// Bulk reads extend by read-ahead then clip to actual missing bytes.
+	if priority {
+		r = dls.item.FindMissing(r)
+	} else {
+		r = dls.extendAndFindMissingRangeLocked(r)
+	}
 
 	// If the requested range + read-ahead is already present, we just need
 	// to kick an existing downloader to prevent idle timeout. No new download needed.
@@ -354,7 +446,7 @@ func (dls *Downloaders) ensureDownloaderLocked(r ranges.Range) error {
 	}
 
 	// Start new downloader
-	return dls.newDownloaderLocked(r, targetEnd)
+	return dls.newDownloaderLocked(r, targetEnd, priority)
 }
 
 // extendAndFindMissingRangeLocked expands a request by read-ahead and returns
@@ -403,10 +495,15 @@ func (dls *Downloaders) kickExistingDownloaderLocked(pos int64) {
 }
 
 // newDownloaderLocked creates and starts a new downloader
-func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64) error {
+func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64, priority bool) error {
 	baseChunk := dls.chunkSize
 	if baseChunk <= 0 {
 		baseChunk = 4 * 1024 * 1024
+	}
+	// Priority downloaders use a small fixed chunk so the latency-sensitive
+	// bytes return quickly and the NNTP connection is freed for other reads.
+	if priority && baseChunk > probeChunkSize {
+		baseChunk = probeChunkSize
 	}
 
 	// Each downloader gets its own context derived from the Downloaders context.
@@ -425,6 +522,7 @@ func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64) err
 		maxOffset:        targetEnd,
 		baseChunkSize:    baseChunk,
 		currentChunkSize: baseChunk,
+		priority:         priority,
 	}
 
 	dls.dls = append(dls.dls, dl)
@@ -432,20 +530,18 @@ func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64) err
 	// Track active download count
 	dls.item.cache.activeDownloads.Add(1)
 
-	dl.wg.Add(1)
-	go func() {
-		defer dl.wg.Done()
+	dl.wg.Go(func() {
 		defer dls.item.cache.activeDownloads.Add(-1)
 		defer dlCancel() // always release the per-downloader context
 		n, err := dl.run()
-		dl.close(err)
+		dl.close()
 		// Only count real errors. If dl.ctx was canceled (intentional stop/close),
 		// the error is not a network/server failure and must not trip the circuit breaker.
 		if dl.ctx.Err() == nil {
 			dls.countErrors(n, err)
 		}
 		dls.kickWaiters()
-	}()
+	})
 
 	return nil
 }
@@ -485,7 +581,13 @@ func (dls *Downloaders) countErrors(n int64, err error) {
 		if !customerror.IsSilentError(err) {
 			dls.item.logger.Debug().Err(err).Int("count", dls.errorCount).Msg("download error")
 		}
-		if !customerror.IsRetriableError(err) {
+		// Only a genuinely permanent provider failure (article missing, auth,
+		// payment/permission) fast-trips the breaker — retrying those 10× is
+		// pointless. Transient/ambiguous errors (timeout, stall, "stream
+		// produced no data", "exhausted retries") only increment, so the
+		// breaker requires SUSTAINED failure. This is what stops one bad
+		// moment under load from locking a file out of every ffprobe.
+		if nntp.IsArticleNotFoundError(err) || customerror.IsPermanentError(err) {
 			dls.errorCount = maxErrorCount
 		}
 		// Trip circuit breaker when max errors reached
@@ -551,14 +653,19 @@ func (dls *Downloaders) kickWaiters() {
 
 	dls.removeClosed()
 	for _, w := range remaining {
-		missing := dls.extendAndFindMissingRangeLocked(w.r)
+		var missing ranges.Range
+		if w.priority {
+			missing = dls.item.FindMissing(w.r)
+		} else {
+			missing = dls.extendAndFindMissingRangeLocked(w.r)
+		}
 		if missing.IsEmpty() {
 			continue
 		}
 		if dls.findDownloaderForPosLocked(missing.Pos) != nil {
 			continue
 		}
-		_ = dls.ensureDownloaderLocked(w.r)
+		_ = dls.ensureDownloaderLocked(w.r, w.priority)
 		break
 	}
 }
@@ -572,6 +679,9 @@ func (dls *Downloaders) Close(inErr error) error {
 	}
 	dls.closed = true
 	dls.untrackStreamLocked()
+	// An item can die with its breaker open (e.g. idle eviction after a bad
+	// spell); release its slot in the cache-wide gauge or it leaks forever.
+	dls.resetCircuitLocked()
 
 	// Copy slice before unlocking to avoid races while waiting.
 	dlsCopy := make([]*downloader, len(dls.dls))
@@ -630,12 +740,14 @@ func (dls *Downloaders) isCircuitOpen() bool {
 		return false
 	}
 	if time.Now().UnixNano()-openedAt >= int64(circuitCooldownDuration) {
-		// Cooldown expired - reset circuit and clear error budget
+		// Cooldown expired - reset circuit and clear error budget. Go through
+		// resetCircuitLocked so the cache-wide circuit_breakers gauge is
+		// decremented — the previous inline reset skipped that, leaking +1
+		// into the gauge on every cooldown expiry.
 		dls.mu.Lock()
 		openedAt = dls.circuitOpenAt.Load()
 		if openedAt != 0 && time.Now().UnixNano()-openedAt >= int64(circuitCooldownDuration) {
-			dls.circuitOpen.Store(false)
-			dls.circuitOpenAt.Store(0)
+			dls.resetCircuitLocked()
 			dls.errorCount = 0
 			dls.lastErr = nil
 		}
@@ -778,7 +890,17 @@ func (dls *Downloaders) StopAll() {
 		dls.resetCircuitLocked()
 	}
 	dls.stopping = false
+	dls.stopCondLocked().Broadcast() // wake Downloads parked on the teardown
 	dls.mu.Unlock()
+}
+
+// stopCondLocked lazily initializes the teardown condition variable. Caller
+// must hold dls.mu.
+func (dls *Downloaders) stopCondLocked() *sync.Cond {
+	if dls.stopCond == nil {
+		dls.stopCond = sync.NewCond(&dls.mu)
+	}
+	return dls.stopCond
 }
 
 // ensureKickerRunningLocked restarts the kicker goroutine if it has stopped.
@@ -860,10 +982,7 @@ func (dl *downloader) run() (totalBytes int64, err error) {
 
 		// Calculate chunk boundaries
 		// Always download at least chunkSize to reduce Stream calls
-		chunkEnd := start + chunkSize
-		if chunkEnd > fileSize {
-			chunkEnd = fileSize
-		}
+		chunkEnd := min(start+chunkSize, fileSize)
 
 		// Ensure we're downloading something meaningful
 		if chunkEnd <= start {
@@ -900,10 +1019,7 @@ func (dl *downloader) getState() (start, targetEnd, chunkSize, fileSize int64, s
 	}
 
 	fileSize = dl.dls.item.info.Size
-	targetEnd = dl.maxOffset
-	if targetEnd > fileSize {
-		targetEnd = fileSize
-	}
+	targetEnd = min(dl.maxOffset, fileSize)
 
 	return dl.offset, targetEnd, chunkSize, fileSize, dl.stopped
 }
@@ -938,7 +1054,9 @@ func (dl *downloader) downloadChunkWithRetry(start, end int64) (int64, error) {
 	delay := config.DefaultRetryDelay
 	maxDelay := config.DefaultRetryDelayMax
 
-	for attempt := 1; attempt <= attempts; attempt++ {
+	// attempts >= 1 always (retryAttempts floors at 3), so the "last attempt
+	// failed" return inside the loop is the guaranteed exit on failure.
+	for attempt := 1; ; attempt++ {
 		written, err := dl.streamChunk(start, end)
 
 		if err == nil {
@@ -986,8 +1104,6 @@ func (dl *downloader) downloadChunkWithRetry(start, end int64) (int64, error) {
 			delay = maxDelay
 		}
 	}
-
-	return 0, errors.New("exhausted retries")
 }
 
 // getRange returns the current download range
@@ -1064,6 +1180,14 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 		"DFS",
 	)
 
+	// Always drain the coalescing buffer — partial trailing bytes from the
+	// stream still need to land on disk and in info.Rs before we return so
+	// readers see them.
+	flushErr := writer.flush()
+	if err == nil {
+		err = flushErr
+	}
+
 	if err != nil {
 		if dl.ctx.Err() != nil {
 			return writer.written, dl.ctx.Err()
@@ -1074,9 +1198,20 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 		return writer.written, err
 	}
 
-	// Ensure we made progress (either written data or skipped existing data)
-	// If offset hasn't moved, we're in an infinite loop
+	// Ensure we made progress (either written data or skipped existing data).
+	// If offset hasn't moved, re-check whether a concurrent downloader filled
+	// this range while we were streaming. Under high load (ffprobe + import
+	// scan + prefetch all touching the same file) overlapping downloaders are
+	// common; the range being present now is a benign race, NOT a failure —
+	// treating it as one used to trip the circuit breaker and lock the file
+	// out for minutes.
 	if writer.offset == missingRange.Pos {
+		if dl.dls.item.FindMissing(requestedRange).Size <= 0 {
+			dl.mu.Lock()
+			dl.offset = end
+			dl.mu.Unlock()
+			return writer.written, nil
+		}
 		return writer.written, errors.New("stream produced no data")
 	}
 
@@ -1119,6 +1254,13 @@ func (dl *downloader) adjustChunkSize(chunkLen, written int64, success bool) {
 		return
 	}
 
+	// Priority downloaders stay small on purpose — never ramp them up, or a
+	// probe stream would start hogging a connection like a bulk download.
+	if dl.priority {
+		dl.currentChunkSize = dl.baseChunkSize
+		return
+	}
+
 	// Double chunk size on successful download to quickly ramp up on good connections,
 	// but cap at maxChunkSizeMultiplier × base to avoid oversized HTTP range requests on seeks.
 	next := dl.currentChunkSize * 2
@@ -1144,7 +1286,7 @@ func (dl *downloader) stop() {
 }
 
 // close marks the downloader as closed
-func (dl *downloader) close(err error) {
+func (dl *downloader) close() {
 	dl.mu.Lock()
 	dl.closed = true
 	dl.mu.Unlock()
@@ -1164,17 +1306,34 @@ func (dl *downloader) retryAttempts() int {
 	return dl.dls.retries
 }
 
-// cacheWriter writes to the sparse cache, tracking progress
+// cacheWriter writes streamed body bytes straight through to the cache item.
+//
+// Earlier iterations buffered writes here into a 4–16 MB scratch slice
+// before flushing — the idea being to amortize sparse-file WriteAt syscalls.
+// That was the right optimization *before* the cache item had a real block
+// cache underneath. With the buffer.Buffer in place, the buffer's 1 MB
+// blocks already batch small writes into block-sized disk writes at the
+// correct layer; a second coalescer in front of WriteAtNoOverwrite only
+// delays when bytes become visible to waiting readers (a 16 MB buffer
+// pushes the first-byte latency for a player by seconds at typical NNTP
+// throughput, since the waiter is only woken when the buffer flushes).
+//
+// So Write goes directly to WriteAtNoOverwrite. The buffer underneath does
+// the actual write batching — at the right granularity, with the right
+// liveness, and without holding bytes hostage from readers.
 type cacheWriter struct {
 	dl      *downloader
 	item    *CacheItem
-	offset  int64
+	offset  int64 // next write offset; advances with Write
 	written int64
 	// onProgress is called whenever bytes are consumed from the stream.
 	onProgress func(int)
 }
 
 func (w *cacheWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	n, skipped, err := w.item.WriteAtNoOverwrite(p, w.offset)
 	if err != nil {
 		return n, err
@@ -1184,19 +1343,16 @@ func (w *cacheWriter) Write(p []byte) (int, error) {
 	}
 
 	w.dl.mu.Lock()
-	// Track skipped bytes
 	if skipped == n {
 		w.dl.skipped += int64(skipped)
 	} else {
 		w.dl.skipped = 0
 	}
 	w.dl.offset += int64(n)
-
-	// Stop if skipping too much (seeking happened elsewhere)
 	if w.dl.skipped > maxSkipBytes {
 		w.dl.stopped = true
 		w.dl.mu.Unlock()
-		return n, io.EOF // Signal to stop streaming
+		return n, io.EOF
 	}
 	w.dl.mu.Unlock()
 
@@ -1204,13 +1360,15 @@ func (w *cacheWriter) Write(p []byte) (int, error) {
 	actuallyWritten := int64(n - skipped)
 	w.written += actuallyWritten
 
-	// Track total bytes downloaded
 	if actuallyWritten > 0 {
 		w.dl.dls.item.cache.AddDownloadedBytes(actuallyWritten)
 		if w.dl.dls.waiterCount.Load() > 0 {
 			w.dl.dls.kickWaiters()
 		}
 	}
-
 	return n, nil
 }
+
+// flush is a no-op shim kept so streamChunk's existing call site stays
+// legible. The coalescer is gone; nothing buffers.
+func (w *cacheWriter) flush() error { return nil }
